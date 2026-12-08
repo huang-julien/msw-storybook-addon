@@ -1,39 +1,77 @@
 /**
- * Story-file transform.
- * Migrates `parameters.msw.handlers` (and its legacy shapes) into a
- * `beforeEach({ msw }) { msw.use(...) }` annotation. Idempotent: a file
- * that no longer carries `parameters.msw` is left untouched.
- * Only shapes the transform can prove safe are rewritten:
- *   - `RequestHandler[]` (legacy array form)
- *   - `{ handlers: RequestHandler[] }`
- *   - `{ handlers: Record<string, RequestHandler | RequestHandler[]> }`
- * Anything else (custom keys, dynamic values, etc.) is skipped while
- * the user gets a warning to migrate by hand.
- * CSF3 (story-as-object) and CSF2 (post-export `Story.parameters = ...` annotation) are both handled.
+ * Story-file transform: moves recognized `parameters.msw` shapes into a
+ * `beforeEach({ msw })` annotation, and reports the stories it skips.
  */
 
-import { recast, types as t } from 'storybook/internal/babel'
 import {
-  babelParse,
   type CsfFile,
+  type ESTree,
+  type SourceEditor,
+  arrayList,
+  detachedTextOf,
+  lineIndent,
   loadCsf,
-  printCsf
+  objectList,
+  objectProperty,
+  printCsf,
+  removeFromList
 } from 'storybook/internal/csf-tools'
+import {
+  findObjectProperty,
+  isDataProperty,
+  itemComments,
+  printCall,
+  removeOwnStatement,
+  statementEnd
+} from './shared'
 
 /** Why a story was left alone. The CLI phrases its guidance per reason. */
 export type SkipReason = 'unrecognized-shape' | 'existing-before-each'
 
 export interface SkippedStory {
+  /** Export name of the story, or `meta`. */
   story: string
+  /** Why it was left alone. */
   reason: SkipReason
 }
 
 export interface StoryTransformResult {
   /** Transformed source, or null when no changes were needed. */
   code: string | null
-  /** Stories we refused to migrate, with the reason. The CLI surfaces
-   *  these as warnings so the user can migrate them themselves. */
+  /** Stories left for the user to migrate, surfaced by the CLI as warnings. */
   skippedStories: SkippedStory[]
+}
+
+export type MigrationOutcome = 'changed' | 'noop' | SkipReason
+
+interface Csf2Annotation {
+  /** The `Foo.parameters = {...}` / `Foo.story = {...}` statement. */
+  stmt: ESTree.ExpressionStatement
+  /** Local name of the story, as the statement assigns to it. */
+  storyName: string
+  /** `parameters` for CSF2, `story` for v1. */
+  form: 'parameters' | 'story'
+  /** The assigned object literal. */
+  container: ESTree.ObjectExpression
+}
+
+interface StoryAssignment {
+  /** The `Foo.field = value` statement. */
+  stmt: ESTree.ExpressionStatement
+  /** Local name of the story. */
+  storyName: string
+  /** The assigned field. */
+  field: string
+  /** The assigned value. */
+  value: ESTree.Expression
+}
+
+/** The source of the `parameters.msw` handlers and of their comments. */
+interface MswHandlers {
+  /** Handler texts, each with the comments that surround it. */
+  texts: string[]
+  /** Comments around the `msw` key, for the generated `beforeEach`. */
+  comments: string
 }
 
 export function transformStory(source: string): StoryTransformResult {
@@ -44,64 +82,50 @@ export function transformStory(source: string): StoryTransformResult {
       makeTitle: (title?: string) => title || 'default'
     }).parse()
   } catch {
-    // Not parseable as CSF — leave alone.
     return { code: null, skippedStories: [] }
   }
 
+  const editor = parsed.editor
   let changed = false
-
-  // CSF3: meta export + each story export are object literals — walk them.
-  for (const [name, decl] of Object.entries(parsed._storyExports)) {
-    const obj = getStoryObject(decl)
-    if (!obj) continue
-    const result = migrateMswOnObject(obj, name)
+  const record = (story: string, result: MigrationOutcome): void => {
     if (result === 'changed') changed = true
-    else if (result !== 'noop') skipped.push({ story: name, reason: result })
-  }
-  // CSF3 metas are default-exported (`_metaPath`); CSF factory metas are
-  // plain variables (`const meta = preview.meta({...})`) tracked only by
-  // name in `_metaVariableName`.
-  const metaNode =
-    parsed._metaPath?.node ??
-    (parsed._metaVariableName
-      ? findVariableDeclarator(parsed, parsed._metaVariableName)
-      : undefined)
-  if (metaNode) {
-    const meta = resolveStoryObject(parsed, metaNode)
-    if (meta) {
-      const result = migrateMswOnObject(meta, 'meta')
-      if (result === 'changed') changed = true
-      else if (result !== 'noop') skipped.push({ story: 'meta', reason: result })
-    }
+    else if (result !== 'noop') skipped.push({ story, reason: result })
   }
 
-  // CSF2: `Story.parameters = { msw: ... }` annotation statements at the
-  // top level of the file. The RHS of that assignment IS the parameters
-  // object — not a story object — so we need a different emit path that
-  // produces a parallel `Story.beforeEach = ({ msw }) => { msw.use(...) }`
-  // annotation rather than mutating an enclosing object literal.
-  for (let i = parsed._ast.program.body.length - 1; i >= 0; i--) {
-    const stmt = parsed._ast.program.body[i]
-    if (!isCsf2Annotation(stmt, parsed._storyExports)) continue
-    const assign = (stmt as t.ExpressionStatement)
-      .expression as t.AssignmentExpression
-    const left = assign.left as t.MemberExpression
-    const storyName = (left.object as t.Identifier).name
-    const propName =
-      (t.isIdentifier(left.property) && left.property.name) ||
-      (t.isStringLiteral(left.property) && left.property.value) ||
-      null
-    if (propName !== 'parameters' && propName !== 'story') continue
-    if (!t.isObjectExpression(assign.right)) continue
-    const result = migrateCsf2Annotation(
-      parsed,
-      stmt as t.ExpressionStatement,
-      storyName,
-      i,
-      propName
+  // Edits are batched without committing, so every node read here stays
+  // current; each target edits a disjoint span of the file.
+  for (const story of parsed.objects({ meta: false })) {
+    if (story.target.kind !== 'story' || !story.node) continue
+    record(story.target.exportName, migrateMswOnObject(editor, story.node))
+  }
+  for (const meta of parsed.objects({ stories: false })) {
+    if (meta.node) record('meta', migrateMswOnObject(editor, meta.node))
+  }
+
+  // Walked by hand: `objects()` skips a story whose binding is used as a value.
+  const exportNames = new Map(
+    parsed.stories.map((s) => [s.localName ?? s.exportName, s.exportName])
+  )
+  const assignments = parsed.program.body.flatMap((stmt) => {
+    const assignment = asStoryAssignment(stmt)
+    return assignment && exportNames.has(assignment.storyName)
+      ? [assignment]
+      : []
+  })
+  const withBeforeEach = new Set(
+    assignments.flatMap((a) => (a.field === 'beforeEach' ? [a.storyName] : []))
+  )
+  for (const assignment of assignments) {
+    const annotation = asCsf2Annotation(assignment)
+    if (!annotation) continue
+    record(
+      exportNames.get(annotation.storyName) ?? annotation.storyName,
+      migrateCsf2Annotation(
+        editor,
+        annotation,
+        withBeforeEach.has(annotation.storyName)
+      )
     )
-    if (result === 'changed') changed = true
-    else if (result !== 'noop') skipped.push({ story: storyName, reason: result })
   }
 
   if (!changed) {
@@ -110,294 +134,71 @@ export function transformStory(source: string): StoryTransformResult {
   return { code: printCsf(parsed).code, skippedStories: skipped }
 }
 
-// -------- per-object migration
-
-type MigrationOutcome = 'changed' | 'noop' | SkipReason
-
-function migrateMswOnObject(
-  obj: t.ObjectExpression,
-  storyName: string
+/**
+ * Move `parameters.msw` of an object literal into a `beforeEach({ msw })`
+ * method placed before `parameters`. Writes pending edits; does not commit.
+ */
+export function migrateMswOnObject(
+  editor: SourceEditor,
+  obj: ESTree.ObjectExpression
 ): MigrationOutcome {
   const parametersProp = findObjectProperty(obj, 'parameters')
-  if (!parametersProp || !t.isObjectExpression(parametersProp.value))
+  if (!parametersProp || parametersProp.value.type !== 'ObjectExpression')
     return 'noop'
   const parameters = parametersProp.value
   const mswProp = findObjectProperty(parameters, 'msw')
   if (!mswProp) return 'noop'
 
-  const extracted = extractHandlers(mswProp.value)
-  if (!extracted) {
-    // Unrecognised shape — leave the file alone for THIS story.
-    return 'unrecognized-shape'
-  }
+  const handlers = readMswHandlers(editor, parameters, mswProp)
+  if (!handlers) return 'unrecognized-shape'
 
-  // Refuse to silently overwrite an existing beforeEach. The user merges
-  // the handlers into it themselves; we'd rather skip than blow away their
-  // code. `beforeEach` can appear as either a regular property
-  // (`beforeEach: () => {}`) or the method shorthand (`beforeEach() {}`);
-  // check for both.
-  if (extracted.length > 0 && hasAnyProperty(obj, 'beforeEach'))
+  // Never overwrite user code; they merge the handlers in themselves.
+  if (handlers.texts.length > 0 && objectProperty(obj, 'beforeEach'))
     return 'existing-before-each'
 
-  if (extracted.length > 0) {
-    const beforeEachProp = buildBeforeEachProperty(extracted)
-    // Inserted BEFORE parameters so the migrated file reads naturally.
-    const insertIdx = obj.properties.indexOf(parametersProp)
-    obj.properties.splice(insertIdx, 0, beforeEachProp)
-  }
-  // An empty handler list (`msw: []`) has nothing to carry over — the
-  // parameter is simply dropped.
+  const parametersEmptied = parameters.properties.length === 1
 
-  // Strip `msw` from `parameters`; drop `parameters` itself if empty.
-  parameters.properties = parameters.properties.filter((p) => p !== mswProp)
-  if (parameters.properties.length === 0) {
-    obj.properties = obj.properties.filter((p) => p !== parametersProp)
+  if (handlers.texts.length === 0) {
+    if (parametersEmptied) {
+      removeFromList(editor, objectList(editor, obj), [parametersProp])
+    } else {
+      removeFromList(editor, objectList(editor, parameters), [mswProp])
+    }
+    return 'changed'
+  }
+
+  const indent = lineIndent(editor.code, parametersProp.start)
+  const method = buildBeforeEachMethod(editor, handlers, indent)
+  if (parametersEmptied) {
+    editor.edits.overwrite(parametersProp.start, parametersProp.end, method)
+  } else {
+    removeFromList(editor, objectList(editor, parameters), [mswProp])
+    const onOwnLine = editor.code
+      .slice(obj.start, parametersProp.start)
+      .includes('\n')
+    editor.edits.prependRight(
+      parametersProp.start,
+      `${method},${onOwnLine ? `\n${indent}` : ' '}`
+    )
   }
   return 'changed'
 }
 
-// -------- handler extraction
-//
-// Returns an array of Expressions to spread into `msw.use(...)`, or null
-// if the shape isn't one we know how to migrate.
-
-export function extractHandlers(
-  value: t.Expression | t.PatternLike
-): t.Expression[] | null {
-  // Legacy array form: `parameters: { msw: [...handlers] }`
-  if (t.isArrayExpression(value)) {
-    return collectArrayElements(value)
-  }
-  // Object form: `parameters: { msw: { handlers: ... } }`
-  if (t.isObjectExpression(value)) {
-    const handlersProp = findObjectProperty(value, 'handlers')
-    if (!handlersProp) return null
-    const hv = handlersProp.value
-    // `handlers: [h1, h2]`
-    if (t.isArrayExpression(hv)) return collectArrayElements(hv)
-    // `handlers: { name1: h, name2: [h, h] }` — flatten the values.
-    if (t.isObjectExpression(hv)) {
-      const acc: t.Expression[] = []
-      for (const prop of hv.properties) {
-        if (!t.isObjectProperty(prop)) return null // spread/computed → unsupported
-        if (t.isArrayExpression(prop.value)) {
-          const elems = collectArrayElements(prop.value)
-          if (!elems) return null
-          acc.push(...elems)
-        } else if (isHandlerLikeExpression(prop.value)) {
-          acc.push(prop.value as t.Expression)
-        } else {
-          return null
-        }
-      }
-      return acc
-    }
-    return null
-  }
-  return null
-}
-
-function collectArrayElements(arr: t.ArrayExpression): t.Expression[] | null {
-  const acc: t.Expression[] = []
-  for (const el of arr.elements) {
-    if (el === null) return null // sparse array
-    if (t.isSpreadElement(el)) {
-      // Allow spreads like `...sharedHandlers` to flow through.
-      acc.push(el as unknown as t.Expression)
-      continue
-    }
-    if (!isHandlerLikeExpression(el)) return null
-    acc.push(el as t.Expression)
-  }
-  return acc
-}
-
-function isHandlerLikeExpression(node: t.Node): boolean {
-  // Anything that can sensibly be spread into `msw.use(...)` — calls,
-  // identifiers, member expressions, conditionals, etc. Reject literal
-  // primitives so we don't migrate something obviously wrong.
-  return (
-    !t.isStringLiteral(node) &&
-    !t.isNumericLiteral(node) &&
-    !t.isBooleanLiteral(node)
-  )
-}
-
-// -------- AST builders
-//
-// The `beforeEach` shells are parsed from source templates WITH recast so
-// they keep original tokens and print compactly (`beforeEach({ msw })`);
-// nodes built via `t.*` get exploded across lines by recast's pretty
-// printer. Only the `msw.use(...)` arguments are spliced in.
-
-function parseTemplate(template: string): t.ObjectExpression {
-  const parsed = recast.parse(template, {
-    parser: { parse: (source: string) => babelParse(source) }
-  }) as { program: t.Program }
-  const stmt = parsed.program.body[0] as t.ExpressionStatement
-  return stmt.expression as t.ObjectExpression
-}
-
-export function buildBeforeEachProperty(
-  handlers: t.Expression[]
-): t.ObjectMethod {
-  // beforeEach({ msw }) { msw.use(...handlers) }
-  const obj = parseTemplate(
-    '({\n  beforeEach({ msw }) {\n    msw.use()\n  }\n})'
-  )
-  const method = obj.properties[0] as t.ObjectMethod
-  const call = (method.body.body[0] as t.ExpressionStatement)
-    .expression as t.CallExpression
-  call.arguments.push(...(handlers as (t.Expression | t.SpreadElement)[]))
-  return method
-}
-
-export function buildBeforeEachArrow(
-  handlers: t.Expression[]
-): t.ArrowFunctionExpression {
-  // ({ msw }) => { msw.use(...handlers) }
-  const obj = parseTemplate(
-    '({\n  beforeEach: ({ msw }) => {\n    msw.use()\n  }\n})'
-  )
-  const prop = obj.properties[0] as t.ObjectProperty
-  const arrow = prop.value as t.ArrowFunctionExpression
-  const body = arrow.body as t.BlockStatement
-  const call = (body.body[0] as t.ExpressionStatement)
-    .expression as t.CallExpression
-  call.arguments.push(...(handlers as (t.Expression | t.SpreadElement)[]))
-  return arrow
-}
-
-// -------- helpers
-
-export function findObjectProperty(
-  obj: t.ObjectExpression,
-  name: string
-): t.ObjectProperty | undefined {
-  for (const prop of obj.properties) {
-    if (!t.isObjectProperty(prop)) continue
-    const key = prop.key
-    if (t.isIdentifier(key) && key.name === name) return prop
-    if (t.isStringLiteral(key) && key.value === name) return prop
-  }
-  return undefined
-}
-
-// Like findObjectProperty but also matches `name() {}` method shorthand.
-export function hasAnyProperty(obj: t.ObjectExpression, name: string): boolean {
-  for (const prop of obj.properties) {
-    if (t.isObjectProperty(prop) || t.isObjectMethod(prop)) {
-      const key = prop.key
-      if (t.isIdentifier(key) && key.name === name) return true
-      if (t.isStringLiteral(key) && key.value === name) return true
-    }
-  }
-  return false
-}
-
-function getStoryObject(node: t.Node): t.ObjectExpression | undefined {
-  if (t.isVariableDeclarator(node)) {
-    let init = node.init
-    if (t.isTSSatisfiesExpression(init) || t.isTSAsExpression(init))
-      init = init.expression
-    if (init && t.isObjectExpression(init)) return init
-    if (init) return unwrapFactoryCall(init)
-  } else if (t.isExportDefaultDeclaration(node)) {
-    let init: t.Node | null | undefined = node.declaration
-    if (init && (t.isTSSatisfiesExpression(init) || t.isTSAsExpression(init)))
-      init = init.expression
-    if (init && t.isObjectExpression(init)) return init
-  }
-  return undefined
-}
-
-// CSF factories wrap the annotations object in a call:
-// `preview.meta({...})` and `meta.story({...})`. An argument-less
-// `meta.story()` has nothing to migrate.
-function unwrapFactoryCall(node: t.Node): t.ObjectExpression | undefined {
-  if (
-    t.isCallExpression(node) &&
-    t.isMemberExpression(node.callee) &&
-    t.isIdentifier(node.callee.property) &&
-    (node.callee.property.name === 'meta' ||
-      node.callee.property.name === 'story') &&
-    node.arguments[0] != null &&
-    t.isObjectExpression(node.arguments[0])
-  ) {
-    return node.arguments[0]
-  }
-  return undefined
-}
-
-// Resolve a "story object" through one level of indirection.
-//
-// CSF3 meta is commonly:
-//
-//     const meta = { ... }
-//     export default meta
-//
-// The CsfFile's `_metaPath` for that shape points at the
-// `export default meta` declaration, whose `.declaration` is an
-// `Identifier`. We follow the identifier back to its variable declarator
-// in the file's top-level body and return the underlying ObjectExpression.
-function resolveStoryObject(
-  parsed: CsfFile,
-  node: t.Node
-): t.ObjectExpression | undefined {
-  const direct = getStoryObject(node)
-  if (direct) return direct
-  if (t.isExportDefaultDeclaration(node)) {
-    let decl: t.Node | null | undefined = node.declaration
-    if (decl && (t.isTSSatisfiesExpression(decl) || t.isTSAsExpression(decl))) {
-      decl = decl.expression
-    }
-    if (decl && t.isIdentifier(decl)) {
-      const ref = findVariableDeclarator(parsed, decl.name)
-      if (ref) return getStoryObject(ref)
-    }
-  }
-  return undefined
-}
-
-function findVariableDeclarator(
-  parsed: CsfFile,
-  name: string
-): t.VariableDeclarator | undefined {
-  for (const stmt of parsed._ast.program.body) {
-    const decl = t.isExportNamedDeclaration(stmt) ? stmt.declaration : stmt
-    if (!decl || !t.isVariableDeclaration(decl)) continue
-    for (const d of decl.declarations) {
-      if (t.isIdentifier(d.id) && d.id.name === name) return d
-    }
-  }
-  return undefined
-}
-
-// CSF2 annotations, in both historical forms:
-//
-//   Foo.parameters = { msw: { handlers: [...] } }
-//   Foo.story = { parameters: { msw: { handlers: [...] } } }   (v1 style)
-//
-// We can't inject `beforeEach` into a story object (the export is a
-// function, not an object literal), so we emit a parallel sibling
-// annotation: `Foo.beforeEach = ({ msw }) => { msw.use(...) }`.
 function migrateCsf2Annotation(
-  parsed: CsfFile,
-  stmt: t.ExpressionStatement,
-  storyName: string,
-  stmtIndex: number,
-  form: 'parameters' | 'story'
+  editor: SourceEditor,
+  { stmt, storyName, form, container }: Csf2Annotation,
+  hasBeforeEach: boolean
 ): MigrationOutcome {
-  const assign = stmt.expression as t.AssignmentExpression
-  const container = assign.right as t.ObjectExpression
-
-  let parametersObj: t.ObjectExpression
-  let storyParametersProp: t.ObjectProperty | undefined
+  let parametersObj: ESTree.ObjectExpression
+  let storyParametersProp: ESTree.ObjectProperty | undefined
   if (form === 'parameters') {
     parametersObj = container
   } else {
     storyParametersProp = findObjectProperty(container, 'parameters')
-    if (!storyParametersProp || !t.isObjectExpression(storyParametersProp.value)) {
+    if (
+      !storyParametersProp ||
+      storyParametersProp.value.type !== 'ObjectExpression'
+    ) {
       return 'noop'
     }
     parametersObj = storyParametersProp.value
@@ -406,64 +207,198 @@ function migrateCsf2Annotation(
   const mswProp = findObjectProperty(parametersObj, 'msw')
   if (!mswProp) return 'noop'
 
-  // csf-tools collects every `Foo.<key> = ...` assignment (and the keys of
-  // a v1 `Foo.story = {...}` object) into `_storyAnnotations` — the
-  // authoritative place to check for an existing `beforeEach`.
-  if (parsed._storyAnnotations[storyName]?.beforeEach != null) {
+  // A v1 `Foo.story = {...}` is not read as story fields, so its keys are checked directly.
+  if (
+    hasBeforeEach ||
+    (form === 'story' && objectProperty(container, 'beforeEach'))
+  ) {
     return 'existing-before-each'
   }
 
-  const handlers = extractHandlers(mswProp.value)
+  const handlers = readMswHandlers(editor, parametersObj, mswProp)
   if (!handlers) return 'unrecognized-shape'
 
-  // Strip `msw` from the parameters object, then unwind empty containers:
-  // an emptied `parameters` comes off the story object; an emptied
-  // statement is dropped. An empty handler list has nothing to carry over,
-  // so no `beforeEach` sibling is emitted for it.
-  parametersObj.properties = parametersObj.properties.filter(
-    (p) => p !== mswProp
-  )
-  if (
-    storyParametersProp &&
-    parametersObj.properties.length === 0
-  ) {
-    container.properties = container.properties.filter(
-      (p) => p !== storyParametersProp
-    )
-  }
-  const statementEmptied = container.properties.length === 0
+  const parametersEmptied = parametersObj.properties.length === 1
+  const statementEmptied =
+    parametersEmptied &&
+    (form === 'parameters' || container.properties.length === 1)
 
-  if (handlers.length === 0) {
-    if (statementEmptied) {
-      parsed._ast.program.body.splice(stmtIndex, 1)
+  if (statementEmptied) {
+    if (handlers.texts.length === 0) {
+      removeOwnStatement(editor, stmt)
+    } else {
+      editor.edits.overwrite(
+        stmt.start,
+        statementEnd(editor, stmt),
+        buildBeforeEachAssignment(editor, storyName, handlers)
+      )
     }
     return 'changed'
   }
 
-  const beforeEachAssign = t.expressionStatement(
-    t.assignmentExpression(
-      '=',
-      t.memberExpression(t.identifier(storyName), t.identifier('beforeEach')),
-      buildBeforeEachArrow(handlers)
-    )
-  )
-
-  if (statementEmptied) {
-    parsed._ast.program.body.splice(stmtIndex, 1, beforeEachAssign)
+  if (storyParametersProp && parametersEmptied) {
+    removeFromList(editor, objectList(editor, container), [storyParametersProp])
   } else {
-    parsed._ast.program.body.splice(stmtIndex + 1, 0, beforeEachAssign)
+    removeFromList(editor, objectList(editor, parametersObj), [mswProp])
+  }
+  if (handlers.texts.length > 0) {
+    editor.edits.appendLeft(
+      statementEnd(editor, stmt),
+      `\n\n${buildBeforeEachAssignment(editor, storyName, handlers)}`
+    )
   }
   return 'changed'
 }
 
-function isCsf2Annotation(
-  stmt: t.Statement,
-  storyExports: Record<string, unknown>
-): boolean {
-  if (!t.isExpressionStatement(stmt)) return false
+/**
+ * Source text of a `beforeEach` method whose first line starts at `indent`.
+ *
+ * @example
+ * beforeEach({ msw }) {
+ *   msw.use(a, b)
+ * }
+ */
+function buildBeforeEachMethod(
+  editor: SourceEditor,
+  handlers: MswHandlers,
+  indent: string
+): string {
+  const inner = indent + editor.indent
+  const semi = editor.semicolons ? ';' : ''
+  const use = printCall('msw.use', handlers.texts, inner, editor.indent)
+  const comments = handlers.comments.replaceAll('\n', `\n${indent}`)
+  return `${comments}beforeEach({ msw }) {\n${inner}${use}${semi}\n${indent}}`
+}
+
+/**
+ * Source text of a top-level CSF2 `beforeEach` annotation.
+ *
+ * @example
+ * Foo.beforeEach = ({ msw }) => {
+ *   msw.use(a)
+ * }
+ */
+function buildBeforeEachAssignment(
+  editor: SourceEditor,
+  storyName: string,
+  handlers: MswHandlers
+): string {
+  const semi = editor.semicolons ? ';' : ''
+  const use = printCall('msw.use', handlers.texts, editor.indent, editor.indent)
+  return `${handlers.comments}${storyName}.beforeEach = ({ msw }) => {\n${editor.indent}${use}${semi}\n}${semi}`
+}
+
+/** `extractHandlers` of an `msw` property, with the comments around its key. */
+function readMswHandlers(
+  editor: SourceEditor,
+  parameters: ESTree.ObjectExpression,
+  mswProp: ESTree.ObjectProperty
+): MswHandlers | null {
+  const texts = extractHandlers(editor, mswProp.value)
+  if (!texts) return null
+  const comments = itemComments(editor, objectList(editor, parameters), mswProp)
+  return { texts, comments }
+}
+
+/**
+ * The handler texts to spread into `msw.use(...)`, each with its comments,
+ * or null for a shape the codemod does not recognize.
+ *
+ * @example
+ * extractHandlers(`[a, ...b]`) // ['a', '...b']
+ * extractHandlers(`{ handlers: [a] }`) // ['a']
+ * extractHandlers(`{ handlers: { x: a, y: [b] } }`) // ['a', 'b']
+ * extractHandlers(`getHandlers()`) // null
+ */
+function extractHandlers(
+  editor: SourceEditor,
+  value: ESTree.Node
+): string[] | null {
+  if (value.type === 'ArrayExpression') {
+    return collectArrayElements(editor, value)
+  }
+  if (value.type !== 'ObjectExpression') return null
+
+  const handlersProp = findObjectProperty(value, 'handlers')
+  if (!handlersProp) return null
+  const hv = handlersProp.value
+  if (hv.type === 'ArrayExpression') return collectArrayElements(editor, hv)
+  if (hv.type !== 'ObjectExpression') return null
+
+  const acc: string[] = []
+  for (const prop of hv.properties) {
+    if (!isDataProperty(prop)) return null
+    const comments = itemComments(editor, objectList(editor, hv), prop)
+    if (prop.value.type === 'ArrayExpression') {
+      const elems = collectArrayElements(editor, prop.value)
+      if (!elems) return null
+      if (elems.length > 0) elems[0] = comments + elems[0]
+      acc.push(...elems)
+    } else if (isHandlerLikeExpression(prop.value)) {
+      acc.push(comments + detachedTextOf(prop.value))
+    } else {
+      return null
+    }
+  }
+  return acc
+}
+
+function collectArrayElements(
+  editor: SourceEditor,
+  arr: ESTree.ArrayExpression
+): string[] | null {
+  const list = arrayList(editor, arr)
+  const acc: string[] = []
+  for (const el of arr.elements) {
+    if (el === null) return null
+    if (el.type !== 'SpreadElement' && !isHandlerLikeExpression(el)) return null
+    acc.push(itemComments(editor, list, el) + detachedTextOf(el))
+  }
+  return acc
+}
+
+/** Rejects primitive literals, which cannot be request handlers. */
+function isHandlerLikeExpression(node: ESTree.Node): boolean {
+  if (node.type !== 'Literal') return true
+  const kind = typeof node.value
+  return kind !== 'string' && kind !== 'number' && kind !== 'boolean'
+}
+
+/**
+ * A top-level assignment to a field of a story.
+ *
+ * @example
+ * Foo.parameters = { msw: [...] }
+ * Foo['beforeEach'] = () => {}
+ */
+function asStoryAssignment(stmt: ESTree.Node): StoryAssignment | null {
+  if (stmt.type !== 'ExpressionStatement') return null
   const expr = stmt.expression
-  if (!t.isAssignmentExpression(expr)) return false
-  if (!t.isMemberExpression(expr.left)) return false
-  if (!t.isIdentifier(expr.left.object)) return false
-  return Boolean(storyExports[expr.left.object.name])
+  if (expr.type !== 'AssignmentExpression' || expr.operator !== '=') return null
+  const left = expr.left
+  if (left.type !== 'MemberExpression' || left.object.type !== 'Identifier')
+    return null
+  const field = left.computed
+    ? left.property.type === 'Literal' && left.property.value
+    : left.property.type === 'Identifier' && left.property.name
+  if (typeof field !== 'string') return null
+  return { stmt, storyName: left.object.name, field, value: expr.right }
+}
+
+/**
+ * A story assignment that can carry `parameters.msw`.
+ *
+ * @example
+ * Foo.parameters = { msw: [...] }
+ * Foo.story = { parameters: { msw: [...] } } // v1
+ */
+function asCsf2Annotation({
+  stmt,
+  storyName,
+  field,
+  value
+}: StoryAssignment): Csf2Annotation | null {
+  if (field !== 'parameters' && field !== 'story') return null
+  if (value.type !== 'ObjectExpression') return null
+  return { stmt, storyName, form: field, container: value }
 }

@@ -14,13 +14,19 @@ import { existsSync } from 'node:fs'
 import os from 'node:os'
 import { join, relative, resolve, sep } from 'node:path'
 
-import { formatFileContent, globToRegexp } from 'storybook/internal/common'
+import {
+  formatFileContent,
+  globToRegexp,
+  versions
+} from 'storybook/internal/common'
 import { CLI_COLORS, logger } from 'storybook/internal/node-logger'
 import { dedent } from 'ts-dedent'
 
-import { transformStory } from './transforms/stories'
-import { transformPreview } from './transforms/preview'
-import { transformMain } from './transforms/main'
+import {
+  isSupportedStorybook,
+  LEGACY_CODEMOD_VERSION,
+  MIN_STORYBOOK_VERSION
+} from './storybook-version'
 
 const DEFAULT_GLOB = '**/*.{stories,story}.{js,jsx,ts,tsx,mjs,mjsx,mts,mtsx}'
 const MIGRATION_URL =
@@ -156,6 +162,27 @@ async function main(): Promise<void> {
   }
 
   const args = parseArgs(argv)
+
+  if (!isSupportedStorybook(versions.storybook)) {
+    logger.error(
+      dedent`
+        This command requires Storybook ${MIN_STORYBOOK_VERSION} or higher (found ${versions.storybook}).
+        On older Storybook versions, run instead:
+        ${CLI_COLORS.cta(`npx msw-storybook-addon@${LEGACY_CODEMOD_VERSION} migrate`)}
+      `
+    )
+    process.exit(1)
+  }
+
+  // Loaded after the version check: older Storybook versions lack the
+  // `csf-tools` exports these import, which would fail before it runs.
+  const [{ transformStory }, { transformPreview }, { transformMain }] =
+    await Promise.all([
+      import('./transforms/stories'),
+      import('./transforms/preview'),
+      import('./transforms/main')
+    ])
+
   const cwd = process.cwd()
   const configDir = resolve(cwd, args.configDir)
 

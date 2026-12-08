@@ -1,24 +1,18 @@
 /**
- * `.storybook/main.{js,ts}` transform.
- *
- * Single responsibility: ensure `'msw-storybook-addon'` is in the
- * `addons` array of the exported Storybook config. The registration is
- * what `npx storybook automigrate csf-factories` reads later to wire the
- * addon into a CSF Next preview.
- *
- * Idempotent: if the entry already exists — as a bare string, a
- * resolver-wrapped call (`getAbsolutePath('msw-storybook-addon')`), or
- * the object form `{ name, options }` — the file isn't touched.
+ * `.storybook/main` transform: registers `msw-storybook-addon` in `addons`,
+ * following the resolver convention of the existing entries.
  */
 
-import { types as t } from 'storybook/internal/babel'
 import {
   type ConfigFile,
+  type ESTree,
+  isStringLiteral,
   loadConfig,
-  printConfig
+  parseExpression,
+  printConfig,
+  printString
 } from 'storybook/internal/csf-tools'
-
-const ADDON_PACKAGE = 'msw-storybook-addon'
+import { ADDON_PACKAGE, findObjectProperty } from './shared'
 
 export function transformMain(source: string): string | null {
   let parsed: ConfigFile
@@ -28,97 +22,83 @@ export function transformMain(source: string): string | null {
     return null
   }
 
-  // The parser resolves plain objects, `defineMain({...})`-wrapped configs
-  // and variable-declared default exports alike.
-  if (!parsed._exportsObject) return null
+  if (!parsed.node) return null
 
-  const addonsNode = parsed.getFieldNode(['addons'])
-
-  if (!addonsNode) {
-    parsed.setFieldValue(['addons'], [ADDON_PACKAGE])
-    return printConfig(parsed).code
+  const addonsProp = findObjectProperty(parsed.node, 'addons')
+  if (!addonsProp) {
+    return appendAddon(parsed, ADDON_PACKAGE)
   }
 
-  if (!t.isArrayExpression(addonsNode)) {
-    // `addons` exists but isn't an array literal (e.g. a spread of a
-    // shared list). Refuse rather than guess.
-    return null
-  }
+  // Refuse rather than guess for e.g. a shared list variable.
+  if (addonsProp.value.type !== 'ArrayExpression') return null
+  const addons = addonsProp.value
 
-  if (alreadyHasAddon(addonsNode)) {
-    return null
-  }
+  if (alreadyHasAddon(addons)) return null
 
-  // Follow the project's convention: pnpm setups commonly wrap addon
-  // entries in a resolver call — `addons: [getAbsolutePath('addon-name')]`.
-  // A plain string would not resolve there, so the new entry is wrapped
-  // with the same function.
-  const wrapper = detectWrapperName(addonsNode)
+  // pnpm setups wrap entries in a resolver (`getAbsolutePath('addon')`); a
+  // plain string would not resolve there, so the new entry follows suit.
+  const wrapper = detectWrapperName(addons)
   if (wrapper) {
-    parsed.appendNodeToArray(
-      ['addons'],
-      t.callExpression(t.identifier(wrapper), [
-        parsed.valueToNode(ADDON_PACKAGE) as t.Expression
-      ])
-    )
-  } else {
-    parsed.appendValueToArray(['addons'], ADDON_PACKAGE)
+    const arg = printString(ADDON_PACKAGE, parsed.editor.quote)
+    return appendAddon(parsed, parseExpression(`${wrapper}(${arg})`))
   }
+  return appendAddon(parsed, ADDON_PACKAGE)
+}
+
+function appendAddon(
+  parsed: ConfigFile,
+  entry: string | ESTree.Expression
+): string | null {
+  if (!parsed.append(['addons'], entry).ok) return null
   return printConfig(parsed).code
 }
 
-/** Unwrap an `addons` array entry to the addon package name it refers to.
- *  Handles the bare string, the wrapped call (`getAbsolutePath('pkg')` or
- *  any single-string-argument resolver), and the object form — with either
- *  a string or a wrapped call as `name`. */
-function resolveAddonName(el: t.Node): string | null {
-  if (t.isStringLiteral(el)) return el.value
-  if (
-    t.isCallExpression(el) &&
-    t.isIdentifier(el.callee) &&
-    el.arguments.length === 1 &&
-    t.isStringLiteral(el.arguments[0])
-  ) {
-    return el.arguments[0].value
-  }
-  if (t.isObjectExpression(el)) {
-    const name = findProperty(el, 'name')
+/**
+ * The addon package an `addons` entry refers to.
+ *
+ * @example
+ * 'pkg'
+ * getAbsolutePath('pkg')
+ * { name: 'pkg' }
+ * { name: getAbsolutePath('pkg') }
+ */
+function resolveAddonName(el: ESTree.Node): string | null {
+  if (isStringLiteral(el)) return el.value
+  const wrapped = wrappedAddon(el)
+  if (wrapped) return wrapped.name
+  if (el.type === 'ObjectExpression') {
+    const name = findObjectProperty(el, 'name')
     if (name) return resolveAddonName(name.value)
   }
   return null
 }
 
-function alreadyHasAddon(arr: t.ArrayExpression): boolean {
+function alreadyHasAddon(arr: ESTree.ArrayExpression): boolean {
   return arr.elements.some(
     (el) => el != null && resolveAddonName(el) === ADDON_PACKAGE
   )
 }
 
 /** The resolver function name used by existing entries, if any. */
-function detectWrapperName(arr: t.ArrayExpression): string | null {
+function detectWrapperName(arr: ESTree.ArrayExpression): string | null {
   for (const el of arr.elements) {
-    if (
-      el &&
-      t.isCallExpression(el) &&
-      t.isIdentifier(el.callee) &&
-      el.arguments.length === 1 &&
-      t.isStringLiteral(el.arguments[0])
-    ) {
-      return el.callee.name
-    }
+    const wrapped = el && wrappedAddon(el)
+    if (wrapped) return wrapped.callee
   }
   return null
 }
 
-function findProperty(
-  obj: t.ObjectExpression,
-  name: string
-): t.ObjectProperty | undefined {
-  for (const prop of obj.properties) {
-    if (!t.isObjectProperty(prop)) continue
-    const key = prop.key
-    if (t.isIdentifier(key) && key.name === name) return prop
-    if (t.isStringLiteral(key) && key.value === name) return prop
+/** `resolver('pkg')`: any single-string-argument call on an identifier. */
+function wrappedAddon(
+  el: ESTree.Node
+): { callee: string; name: string } | null {
+  if (
+    el.type === 'CallExpression' &&
+    el.callee.type === 'Identifier' &&
+    el.arguments.length === 1 &&
+    isStringLiteral(el.arguments[0])
+  ) {
+    return { callee: el.callee.name, name: el.arguments[0].value }
   }
-  return undefined
+  return null
 }

@@ -20,7 +20,7 @@ export default defineConfig({
         plugins: [
           storybookTest({
             configDir: new URL('./.storybook', import.meta.url).pathname,
-            storybookScript: 'pnpm storybook -- --no-open',
+            storybookScript: 'pnpm storybook',
           }),
         ],
       },

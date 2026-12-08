@@ -1,56 +1,38 @@
 /**
- * `.storybook/preview.{js,ts,jsx,tsx}` transform.
- *
- * Migrates a v2 preview to the v3 wiring:
- *
- *   CSF 3.0 (plain-object preview):
- *     - `loaders: [mswLoader]` / `loaders: mswLoader` → `loaders: [mswLoader()]`
- *     - `decorators: [mswDecorator]` → removed; a `mswLoader()` loader is
- *       ensured instead (the 2.x migration documented them as equivalent).
- *     - `initialize()` (bare) → removed.
- *     - `initialize(options[, initialHandlers])` → removed; folded into a
- *       setup function passed to `mswLoader(async () => { ... })`.
- *     - `import { mswLoader } from 'msw-storybook-addon'` → retargeted to
- *       the `msw-storybook-addon/csf3` subpath.
- *
- *   CSF Next (`definePreview({...})`):
- *     - Any leftover v2/v3 wiring (loaders, decorators, `initialize`) is
- *       stripped and `addonMsw()` is ensured in `addons: [...]`, with
- *       `initialize` options folded into `addonMsw(setup)`.
- *     - A file with no msw wiring at all is left untouched.
- *
- *   Opt-in (`migrateParameters`): preview-level `parameters.msw` is
- *   converted into a `beforeEach({ msw })` hook using the same
- *   recognised-shapes-only rules as the story transform.
- *
- * Skip-and-warn (the file is left untouched and a warning is returned):
- *     - `const worker = initialize(...)` — the return value is captured;
- *       v3 has no synchronous worker reference to give back.
- *     - `initialize` referenced anywhere other than a plain top-level call
- *       (conditional calls, re-exports, passing it around).
- *     - More than one `initialize(...)` call.
- *     - `initialize(...args)` spread arguments.
- *     - `initialize` options to fold, but the existing `mswLoader(...)` /
- *       `addonMsw(...)` already carries a setup function.
- *
- * Idempotent: running twice produces the same result and no spurious diff.
+ * `.storybook/preview` transform: migrates v2 wiring (`initialize`,
+ * `mswLoader`, `mswDecorator`) to `mswLoader()` (CSF 3) or `addonMsw()` (CSF Next).
  */
 
-import { types as t } from 'storybook/internal/babel'
 import {
   type ConfigFile,
+  type CsfMutationResult,
+  type ESTree,
+  type SourceEditor,
+  appendToList,
+  argumentList,
+  arrayList,
+  detachedTextOf,
+  importedName,
   isCsfFactoryPreview,
+  lineIndent,
   loadConfig,
-  printConfig
+  objectList,
+  prependToList,
+  printConfig,
+  printString,
+  reindent,
+  removeFromList
 } from 'storybook/internal/csf-tools'
 import {
-  buildBeforeEachProperty,
-  extractHandlers,
+  type SourceList,
+  ADDON_PACKAGE,
   findObjectProperty,
-  hasAnyProperty
-} from './stories'
+  itemComments,
+  printCall,
+  removeOwnStatement
+} from './shared'
+import { migrateMswOnObject } from './stories'
 
-const ADDON_PACKAGE = 'msw-storybook-addon'
 const CSF3_SUBPATH = 'msw-storybook-addon/csf3'
 const PREVIEW_SUBPATH = 'msw-storybook-addon/preview'
 const MSW_BROWSER = 'msw/browser'
@@ -61,14 +43,11 @@ export interface PreviewTransformOptions {
 }
 
 export interface PreviewTransformResult {
-  /** Transformed source, or null when no changes were needed (or the file
-   *  was skipped — check `warnings`). */
+  /** Transformed source, or null when unchanged or skipped (see `warnings`). */
   code: string | null
   /** Human-readable reasons for anything the codemod refused to migrate. */
   warnings: string[]
-  /** Whether the preview uses CSF Next (`definePreview`). Undefined when
-   *  the file could not be parsed. The CLI uses this to tailor its
-   *  follow-up guidance. */
+  /** Whether the preview uses `definePreview`; undefined when it did not parse. */
   csfNext?: boolean
 }
 
@@ -81,20 +60,27 @@ interface AddonImports {
   mswDecorator?: string
   /** Local name of the default export (`addonMsw`), if imported. */
   addonDefault?: string
-  /** Local name of `import * as x from 'msw-storybook-addon/preview'` —
-   *  what `storybook automigrate csf-factories` injects into `addons`.
-   *  A no-op at runtime in v3, so it gets replaced with `addonMsw()`. */
+  /**
+   * Local name of `import * as x from 'msw-storybook-addon/preview'`, which
+   * `storybook automigrate csf-factories` injects into `addons`; a no-op in v3.
+   */
   previewNamespace?: string
 }
 
+/** A top-level `initialize(...)` call, with its arguments as source text. */
 interface InitializeFold {
-  /** The top-level `initialize(...)` statement to remove. */
-  stmt: t.ExpressionStatement
+  /** The statement to remove. Only valid before the first commit. */
+  stmt: ESTree.ExpressionStatement
   /** `worker.start()` options — first argument, carried verbatim. */
-  options?: t.Expression
+  options?: string
   /** Initial handlers — second argument, spread into `setupWorker(...)`. */
-  handlers?: t.Expression
+  handlers?: string[]
 }
+
+type EditOutcome = 'changed' | 'unchanged' | 'conflict'
+
+/** A config edit that was refused; the file is then left alone. */
+class RefusedEditError extends Error {}
 
 export function transformPreview(
   source: string,
@@ -108,23 +94,38 @@ export function transformPreview(
     return { code: null, warnings }
   }
 
-  const body = parsed._ast.program.body
-  const imports = collectAddonImports(body)
-  // The parser unwraps call-wrapped and variable-declared default exports,
-  // so this covers `export default {}`, `export default definePreview({})`
-  // and `const preview = definePreview({}); export default preview`.
-  const previewObj = parsed._exportsObject ?? null
+  try {
+    return migratePreview(parsed, source, options, warnings)
+  } catch (error) {
+    if (!(error instanceof RefusedEditError)) throw error
+    warnings.push(
+      `The preview config could not be edited (${error.message}); you will need to migrate this file yourself.`
+    )
+    return { code: null, warnings, csfNext: isCsfFactoryPreview(parsed) }
+  }
+}
+
+/**
+ * Analysis runs on the first parse; each edit then commits, so every step
+ * reads `parsed.node` / `parsed.program` afresh.
+ */
+function migratePreview(
+  parsed: ConfigFile,
+  source: string,
+  options: PreviewTransformOptions,
+  warnings: string[]
+): PreviewTransformResult {
+  const imports = collectAddonImports(parsed.program.body)
+  const previewObj = parsed.node
   const isFactories = isCsfFactoryPreview(parsed)
 
-  // ---- analyze `initialize` usage (before mutating anything) ----
-  let fold: InitializeFold | null = null
-  if (imports.initialize) {
-    const analyzed = analyzeInitialize(parsed, imports.initialize, warnings)
-    if (analyzed === 'skip') {
-      return { code: null, warnings, csfNext: isFactories }
-    }
-    fold = analyzed
+  const analyzed = imports.initialize
+    ? analyzeInitialize(parsed, imports.initialize, warnings)
+    : null
+  if (analyzed === 'skip') {
+    return { code: null, warnings, csfNext: isFactories }
   }
+  const fold = analyzed
 
   const usesMsw =
     imports.initialize != null ||
@@ -143,13 +144,12 @@ export function transformPreview(
 
   const needsSetup =
     fold != null && (fold.options != null || fold.handlers != null)
+  const setupFromFold = needsSetup ? buildSetupFunction(parsed, fold) : null
 
   let changed = false
 
   if (isFactories) {
-    // ---- CSF Next -------------------------------------------------------
-    // A setup function carried by an existing `mswLoader(setup)` moves onto
-    // `addonMsw(setup)`. Collected before stripping the loader.
+    // A setup function carried by `mswLoader(setup)` moves onto `addonMsw(setup)`.
     const loaderSetup = imports.mswLoader
       ? collectLoaderSetup(previewObj, imports.mswLoader)
       : null
@@ -166,34 +166,40 @@ export function transformPreview(
       return { code: null, warnings, csfNext: true }
     }
 
-    const strippedLoader = imports.mswLoader
-      ? stripMswRef(previewObj, 'loaders', imports.mswLoader)
-      : false
-    const strippedDecorator = imports.mswDecorator
-      ? stripMswRef(previewObj, 'decorators', imports.mswDecorator)
-      : false
-    const hasNamespaceEntry =
-      imports.previewNamespace != null &&
-      findAddonsEntryIndex(previewObj, imports.previewNamespace) !== -1
+    const { mswLoader, mswDecorator, previewNamespace } = imports
+    const loaderRef =
+      mswLoader != null && hasMswRef(previewObj, 'loaders', mswLoader)
+        ? mswLoader
+        : null
+    const decoratorRef =
+      mswDecorator != null && hasMswRef(previewObj, 'decorators', mswDecorator)
+        ? mswDecorator
+        : null
+    const namespaceRef =
+      previewNamespace != null &&
+      findAddonsEntryIndex(previewObj, previewNamespace) !== -1
+        ? previewNamespace
+        : null
     const hasWiring =
-      strippedLoader || strippedDecorator || hasNamespaceEntry || fold != null
+      loaderRef != null ||
+      decoratorRef != null ||
+      namespaceRef != null ||
+      fold != null
 
     if (!hasWiring) {
       if (options.migrateParameters) {
-        if (migratePreviewParameters(previewObj, warnings)) changed = true
+        if (migratePreviewParameters(parsed, warnings)) changed = true
       }
       return finish(parsed, source, changed, warnings, true)
     }
 
-    // Ensure the addon is registered, folding the setup function in.
-    const setupFn = needsSetup
-      ? buildSetupFunction(fold as InitializeFold)
-      : (loaderSetup as t.Expression | null)
+    if (fold != null) removeFoldedStatement(parsed, fold)
+
+    // Registered before the loader is stripped, so the object keeps its layout.
     const addonResult = ensureFactoriesAddon(
       parsed,
-      previewObj,
       imports,
-      setupFn,
+      setupFromFold ?? loaderSetup,
       warnings
     )
     if (addonResult === 'conflict') {
@@ -201,37 +207,30 @@ export function transformPreview(
     }
     changed = true
 
-    if (fold != null) {
-      removeStatement(body, fold.stmt)
-    }
+    if (loaderRef != null) stripMswRef(parsed, 'loaders', loaderRef)
+    if (decoratorRef != null) stripMswRef(parsed, 'decorators', decoratorRef)
+
     removeSpecifiers(parsed, ['initialize', 'mswLoader', 'mswDecorator'])
-    if (hasNamespaceEntry) removePreviewNamespaceImport(parsed)
+    if (namespaceRef != null) removePreviewNamespaceImport(parsed, namespaceRef)
     if (needsSetup) ensureSetupWorkerImport(parsed)
   } else {
-    // ---- CSF 3.0 --------------------------------------------------------
-    // Only wire the loader when the file actually used the loader path
-    // (loader, decorator, or initialize) — a stray default import alone is
-    // not enough to justify injecting wiring.
+    // A stray default import alone does not justify injecting wiring.
     const usesLoaderPath =
       imports.mswLoader != null || imports.mswDecorator != null || fold != null
     if (!usesLoaderPath) {
       if (options.migrateParameters) {
-        if (migratePreviewParameters(previewObj, warnings)) changed = true
+        if (migratePreviewParameters(parsed, warnings)) changed = true
       }
       return finish(parsed, source, changed, warnings, false)
     }
 
-    const loaderName = imports.mswLoader ?? 'mswLoader'
-    const setupFn = needsSetup
-      ? buildSetupFunction(fold as InitializeFold)
-      : null
+    if (fold != null) {
+      removeFoldedStatement(parsed, fold)
+      changed = true
+    }
 
-    const loaderResult = ensureLoaderCall(
-      previewObj,
-      loaderName,
-      setupFn,
-      imports
-    )
+    const loaderName = imports.mswLoader ?? 'mswLoader'
+    const loaderResult = ensureLoaderCall(parsed, loaderName, setupFromFold)
     if (loaderResult === 'conflict') {
       warnings.push(
         '`initialize(...)` options could not be folded: the existing `mswLoader(...)` already receives a setup function. You will need to merge them yourself.'
@@ -241,13 +240,8 @@ export function transformPreview(
     if (loaderResult === 'changed') changed = true
 
     if (imports.mswDecorator) {
-      if (stripMswRef(previewObj, 'decorators', imports.mswDecorator))
+      if (stripMswRef(parsed, 'decorators', imports.mswDecorator))
         changed = true
-    }
-
-    if (fold != null) {
-      removeStatement(body, fold.stmt)
-      changed = true
     }
 
     if (removeSpecifiers(parsed, ['initialize', 'mswDecorator'])) changed = true
@@ -257,7 +251,7 @@ export function transformPreview(
   }
 
   if (options.migrateParameters) {
-    if (migratePreviewParameters(previewObj, warnings)) changed = true
+    if (migratePreviewParameters(parsed, warnings)) changed = true
   }
 
   return finish(parsed, source, changed, warnings, isFactories)
@@ -275,16 +269,21 @@ function finish(
   return { code: code === source ? null : code, warnings, csfNext }
 }
 
-// -------- imports
+/** Unwrap a path edit's result, refusing the whole file when it was refused. */
+function check(result: CsfMutationResult): boolean {
+  if (!result.ok) throw new RefusedEditError(result.diagnostic.message)
+  return result.changed
+}
 
-function collectAddonImports(body: t.Statement[]): AddonImports {
+
+function collectAddonImports(body: ESTree.Program['body']): AddonImports {
   const out: AddonImports = {}
   for (const stmt of body) {
-    if (!t.isImportDeclaration(stmt)) continue
+    if (stmt.type !== 'ImportDeclaration') continue
     const src = stmt.source.value
     if (src === PREVIEW_SUBPATH) {
       for (const spec of stmt.specifiers) {
-        if (t.isImportNamespaceSpecifier(spec)) {
+        if (spec.type === 'ImportNamespaceSpecifier') {
           out.previewNamespace = spec.local.name
         }
       }
@@ -292,10 +291,10 @@ function collectAddonImports(body: t.Statement[]): AddonImports {
     }
     if (src !== ADDON_PACKAGE && src !== CSF3_SUBPATH) continue
     for (const spec of stmt.specifiers) {
-      if (t.isImportDefaultSpecifier(spec)) {
+      if (spec.type === 'ImportDefaultSpecifier') {
         out.addonDefault = spec.local.name
-      } else if (t.isImportSpecifier(spec)) {
-        const name = importedName(spec)
+      } else if (spec.type === 'ImportSpecifier') {
+        const name = importedName(spec.imported)
         if (name === 'initialize') out.initialize = spec.local.name
         if (name === 'mswLoader') out.mswLoader = spec.local.name
         if (name === 'mswDecorator') out.mswDecorator = spec.local.name
@@ -305,187 +304,113 @@ function collectAddonImports(body: t.Statement[]): AddonImports {
   return out
 }
 
-function importedName(spec: t.ImportSpecifier): string | null {
-  const imported = spec.imported
-  return (
-    (t.isIdentifier(imported) && imported.name) ||
-    (t.isStringLiteral(imported) && imported.value) ||
-    null
-  )
-}
-
-/** Remove the given specifiers from addon imports; drop emptied declarations. */
+/** Remove named addon imports; emptied declarations go with them. */
 function removeSpecifiers(parsed: ConfigFile, names: string[]): boolean {
-  let changed = false
-  const body = parsed._ast.program.body
-  for (const stmt of body) {
-    if (!t.isImportDeclaration(stmt)) continue
-    const src = stmt.source.value
-    if (src !== ADDON_PACKAGE && src !== CSF3_SUBPATH) continue
-    const before = stmt.specifiers.length
-    stmt.specifiers = stmt.specifiers.filter((spec) => {
-      if (!t.isImportSpecifier(spec)) return true
-      const name = importedName(spec)
-      return name == null || !names.includes(name)
-    })
-    if (stmt.specifiers.length !== before) changed = true
-  }
-  parsed._ast.program.body = body.filter((stmt) => {
-    if (!t.isImportDeclaration(stmt)) return true
-    const src = stmt.source.value
-    if (src !== ADDON_PACKAGE && src !== CSF3_SUBPATH) return true
-    // Preserve genuine side-effect imports (they never had specifiers we
-    // could have removed); drop declarations we emptied ourselves.
-    return stmt.specifiers.length > 0
-  })
-  return changed
+  const fromRoot = check(parsed.removeImport(names, ADDON_PACKAGE))
+  const fromCsf3 = check(parsed.removeImport(names, CSF3_SUBPATH))
+  return fromRoot || fromCsf3
 }
 
-/** Move a root-package `mswLoader` specifier onto the /csf3 subpath. */
+/** Move a root-package `mswLoader` import onto the /csf3 subpath. */
 function retargetLoaderImport(parsed: ConfigFile): boolean {
-  const body = parsed._ast.program.body
-  let loaderSpec: t.ImportSpecifier | null = null
   let changed = false
-
-  for (const stmt of body) {
-    if (!t.isImportDeclaration(stmt)) continue
-    if (stmt.source.value !== ADDON_PACKAGE) continue
-    const spec = stmt.specifiers.find(
-      (s): s is t.ImportSpecifier =>
-        t.isImportSpecifier(s) && importedName(s) === 'mswLoader'
-    )
-    if (!spec) continue
-
-    const onlySpecifier = stmt.specifiers.length === 1
-    if (onlySpecifier) {
-      stmt.source = t.stringLiteral(CSF3_SUBPATH)
+  let found = findNamedImport(parsed, ADDON_PACKAGE, 'mswLoader')
+  while (found) {
+    const { declaration, specifier } = found
+    if (declaration.specifiers.length === 1) {
+      // Only specifier: retarget in place so the import keeps its position.
+      const quote = declaration.source.raw?.[0] ?? parsed.editor.quote
+      parsed.editor.edits.overwrite(
+        declaration.source.start,
+        declaration.source.end,
+        printString(CSF3_SUBPATH, quote)
+      )
+      parsed.editor.commit()
     } else {
-      stmt.specifiers = stmt.specifiers.filter((s) => s !== spec)
-      loaderSpec = spec
+      check(parsed.removeImport(['mswLoader'], ADDON_PACKAGE))
+      const binding = loaderBinding(specifier.local.name)
+      check(parsed.setImport([binding], CSF3_SUBPATH))
     }
     changed = true
-  }
-
-  if (loaderSpec) {
-    mergeIntoCsf3Import(parsed, loaderSpec)
+    found = findNamedImport(parsed, ADDON_PACKAGE, 'mswLoader')
   }
   return changed
 }
 
-function mergeIntoCsf3Import(
-  parsed: ConfigFile,
-  spec: t.ImportSpecifier
-): void {
-  for (const stmt of parsed._ast.program.body) {
-    if (!t.isImportDeclaration(stmt)) continue
-    if (stmt.source.value !== CSF3_SUBPATH) continue
-    const has = stmt.specifiers.some(
-      (s) => t.isImportSpecifier(s) && importedName(s) === importedName(spec)
-    )
-    if (!has) stmt.specifiers.push(spec)
-    return
-  }
-  parsed._ast.program.body.unshift(
-    t.importDeclaration([spec], t.stringLiteral(CSF3_SUBPATH))
-  )
-}
-
-/** Ensure `import { mswLoader } from 'msw-storybook-addon/csf3'` exists. */
 function ensureLoaderImport(parsed: ConfigFile, localName: string): boolean {
-  for (const stmt of parsed._ast.program.body) {
-    if (!t.isImportDeclaration(stmt)) continue
-    if (stmt.source.value !== CSF3_SUBPATH) continue
-    const has = stmt.specifiers.some(
-      (s) => t.isImportSpecifier(s) && importedName(s) === 'mswLoader'
-    )
-    if (has) return false
-    stmt.specifiers.push(
-      t.importSpecifier(t.identifier(localName), t.identifier('mswLoader'))
-    )
-    return true
-  }
-  parsed._ast.program.body.unshift(
-    t.importDeclaration(
-      [t.importSpecifier(t.identifier(localName), t.identifier('mswLoader'))],
-      t.stringLiteral(CSF3_SUBPATH)
-    )
-  )
-  return true
+  if (findNamedImport(parsed, CSF3_SUBPATH, 'mswLoader')) return false
+  return check(parsed.setImport([loaderBinding(localName)], CSF3_SUBPATH))
 }
 
-/** Ensure `import { setupWorker } from 'msw/browser'` exists. */
 function ensureSetupWorkerImport(parsed: ConfigFile): void {
-  for (const stmt of parsed._ast.program.body) {
-    if (!t.isImportDeclaration(stmt)) continue
-    if (stmt.source.value !== MSW_BROWSER) continue
-    const has = stmt.specifiers.some(
-      (s) => t.isImportSpecifier(s) && importedName(s) === 'setupWorker'
-    )
-    if (!has) {
-      stmt.specifiers.push(
-        t.importSpecifier(
-          t.identifier('setupWorker'),
-          t.identifier('setupWorker')
-        )
-      )
-    }
-    return
-  }
-  parsed._ast.program.body.unshift(
-    t.importDeclaration(
-      [
-        t.importSpecifier(
-          t.identifier('setupWorker'),
-          t.identifier('setupWorker')
-        )
-      ],
-      t.stringLiteral(MSW_BROWSER)
-    )
-  )
+  check(parsed.setImport(['setupWorker'], MSW_BROWSER))
 }
 
-// -------- `initialize` analysis
+/** Drop `import * as x from 'msw-storybook-addon/preview'` once its `addons` entry is replaced. */
+function removePreviewNamespaceImport(parsed: ConfigFile, name: string): void {
+  check(parsed.removeImport({ namespace: name }, PREVIEW_SUBPATH))
+}
+
+function loaderBinding(localName: string): string {
+  return localName === 'mswLoader' ? 'mswLoader' : `mswLoader as ${localName}`
+}
+
+function findNamedImport(
+  parsed: ConfigFile,
+  source: string,
+  name: string
+):
+  | { declaration: ESTree.ImportDeclaration; specifier: ESTree.ImportSpecifier }
+  | undefined {
+  for (const stmt of parsed.program.body) {
+    if (stmt.type !== 'ImportDeclaration' || stmt.source.value !== source)
+      continue
+    for (const specifier of stmt.specifiers) {
+      if (
+        specifier.type === 'ImportSpecifier' &&
+        importedName(specifier.imported) === name
+      ) {
+        return { declaration: stmt, specifier }
+      }
+    }
+  }
+  return undefined
+}
+
 
 function analyzeInitialize(
   parsed: ConfigFile,
   localName: string,
   warnings: string[]
 ): InitializeFold | null | 'skip' {
-  const body = parsed._ast.program.body
-  const calls: { stmt: t.ExpressionStatement; call: t.CallExpression }[] = []
-  const knownNodes = new Set<t.Node>()
-
-  for (const stmt of body) {
-    if (t.isImportDeclaration(stmt)) {
-      knownNodes.add(stmt)
-      continue
-    }
+  const calls: { stmt: ESTree.ExpressionStatement; call: ESTree.CallExpression }[] =
+    []
+  for (const stmt of parsed.program.body) {
     if (
-      t.isExpressionStatement(stmt) &&
-      t.isCallExpression(stmt.expression) &&
-      t.isIdentifier(stmt.expression.callee) &&
+      stmt.type === 'ExpressionStatement' &&
+      stmt.expression.type === 'CallExpression' &&
+      stmt.expression.callee.type === 'Identifier' &&
       stmt.expression.callee.name === localName
     ) {
       calls.push({ stmt, call: stmt.expression })
-      knownNodes.add(stmt.expression.callee)
     }
   }
 
-  // Any other reference to `initialize` (captured return value, conditional
-  // call, passing the function around) → we can't rewrite faithfully.
-  if (
-    countIdentifierReferences(parsed._ast.program, localName, knownNodes) > 0
-  ) {
+  // Any other reference (captured return value, conditional call, passing
+  // the function around) cannot be rewritten faithfully.
+  const binding = parsed.editor.scopes.program.lookup(localName)
+  const callees = new Set<ESTree.Node>(calls.map(({ call }) => call.callee))
+  const otherReferences = (binding?.references ?? []).filter(
+    (ref) => !callees.has(ref)
+  )
+  if (otherReferences.length > 0) {
     warnings.push(
       `\`${localName}\` is used in a way the codemod cannot rewrite (e.g. its return value is captured, or it is called conditionally). You will need to migrate this file yourself — see the "initialize is removed" section of the migration guide.`
     )
     return 'skip'
   }
 
-  if (calls.length === 0) {
-    // Imported but never called — just drop the import.
-    return null
-  }
+  if (calls.length === 0) return null
 
   if (calls.length > 1) {
     warnings.push(
@@ -497,7 +422,7 @@ function analyzeInitialize(
   const { stmt, call } = calls[0]
   const args = call.arguments
 
-  if (args.some((a) => !t.isExpression(a))) {
+  if (args.some((a) => a.type === 'SpreadElement')) {
     warnings.push(
       `\`${localName}(...)\` receives arguments the codemod cannot carry over (e.g. spreads); you will need to migrate this file yourself.`
     )
@@ -510,433 +435,360 @@ function analyzeInitialize(
     return 'skip'
   }
 
+  const [options, handlers] = args
   return {
     stmt,
-    options: (args[0] as t.Expression | undefined) ?? undefined,
-    handlers: (args[1] as t.Expression | undefined) ?? undefined
+    options: options ? detachedTextOf(options) : undefined,
+    handlers: handlers ? initialHandlerTexts(parsed, handlers) : undefined
   }
 }
 
-/** Count `Identifier` references to `name`, ignoring the given nodes and
- *  non-reference positions we can cheaply detect (member properties and
- *  non-computed object keys). Conservative: an unexplained occurrence makes
- *  the caller skip the file. */
-function countIdentifierReferences(
-  root: t.Node,
-  name: string,
-  ignore: Set<t.Node>
-): number {
-  let count = 0
-  const seen = new Set<t.Node>()
-
-  function walk(node: t.Node | null | undefined): void {
-    if (node == null || typeof node !== 'object' || seen.has(node)) return
-    seen.add(node)
-    if (ignore.has(node)) return
-
-    if (t.isIdentifier(node) && node.name === name) {
-      count++
-      return
-    }
-
-    for (const key of Object.keys(node)) {
-      if (
-        key === 'loc' ||
-        key === 'leadingComments' ||
-        key === 'trailingComments' ||
-        key === 'innerComments'
-      ) {
-        continue
-      }
-      // Skip non-reference identifier positions.
-      if (t.isMemberExpression(node) && key === 'property' && !node.computed)
-        continue
-      if (
-        (t.isObjectProperty(node) || t.isObjectMethod(node)) &&
-        key === 'key' &&
-        !node.computed
-      )
-        continue
-
-      const value = (node as unknown as Record<string, unknown>)[key]
-      if (Array.isArray(value)) {
-        for (const item of value) {
-          if (item && typeof item === 'object' && 'type' in item)
-            walk(item as t.Node)
-        }
-      } else if (value && typeof value === 'object' && 'type' in value) {
-        walk(value as t.Node)
-      }
-    }
+/**
+ * Arguments for `setupWorker(...)`, with their comments: an array's
+ * elements, or a spread of anything else.
+ *
+ * @example
+ * initialize(options, [a, b]) // setupWorker(a, b)
+ * initialize(options, shared) // setupWorker(...shared)
+ */
+function initialHandlerTexts(
+  parsed: ConfigFile,
+  handlers: ESTree.Node
+): string[] {
+  if (handlers.type !== 'ArrayExpression') {
+    return [`...${detachedTextOf(handlers)}`]
   }
-
-  walk(root)
-  return count
+  const { editor } = parsed
+  const list = arrayList(editor, handlers)
+  return handlers.elements.flatMap((el) =>
+    el ? [itemComments(editor, list, el) + detachedTextOf(el)] : []
+  )
 }
 
-// -------- setup function builder
-//
-//   async () => {
-//     const worker = setupWorker(...initialHandlers)
-//     await worker.start(options)
-//     return worker
-//   }
-
-function buildSetupFunction(fold: InitializeFold): t.ArrowFunctionExpression {
-  const setupWorkerArgs: (t.Expression | t.SpreadElement)[] = []
-  if (fold.handlers) {
-    if (t.isArrayExpression(fold.handlers)) {
-      for (const el of fold.handlers.elements) {
-        if (el != null)
-          setupWorkerArgs.push(el as t.Expression | t.SpreadElement)
-      }
-    } else {
-      setupWorkerArgs.push(t.spreadElement(fold.handlers))
-    }
-  }
-
-  const startArgs: t.Expression[] = fold.options ? [fold.options] : []
-
-  const bodyStatements: t.Statement[] = [
-    t.variableDeclaration('const', [
-      t.variableDeclarator(
-        t.identifier('worker'),
-        t.callExpression(t.identifier('setupWorker'), setupWorkerArgs)
-      )
-    ]),
-    t.expressionStatement(
-      t.awaitExpression(
-        t.callExpression(
-          t.memberExpression(t.identifier('worker'), t.identifier('start')),
-          startArgs
-        )
-      )
-    ),
-    t.returnStatement(t.identifier('worker'))
-  ]
-
-  const fn = t.arrowFunctionExpression([], t.blockStatement(bodyStatements))
-  fn.async = true
-  return fn
+/** Must run before any other edit: `fold.stmt` belongs to the first parse. */
+function removeFoldedStatement(parsed: ConfigFile, fold: InitializeFold): void {
+  removeOwnStatement(parsed.editor, fold.stmt)
+  parsed.editor.commit()
 }
 
-// -------- CSF 3.0: ensure `loaders: [mswLoader(...)]`
-
-type LoaderOutcome = 'changed' | 'unchanged' | 'conflict'
+/**
+ * Source text of the setup function `initialize(...)` folds into.
+ *
+ * @example
+ * async () => {
+ *   const worker = setupWorker(...initialHandlers)
+ *   await worker.start(options)
+ *   return worker
+ * }
+ */
+function buildSetupFunction(parsed: ConfigFile, fold: InitializeFold): string {
+  const { indent } = parsed.editor
+  const semi = parsed.editor.semicolons ? ';' : ''
+  const handlers = fold.handlers ?? []
+  const options = fold.options ? reindent(fold.options, '', indent) : ''
+  return [
+    'async () => {',
+    `${indent}${printCall('const worker = setupWorker', handlers, indent, indent)}${semi}`,
+    `${indent}await worker.start(${options})${semi}`,
+    `${indent}return worker${semi}`,
+    '}'
+  ].join('\n')
+}
 
 function ensureLoaderCall(
-  previewObj: t.ObjectExpression,
+  parsed: ConfigFile,
   loaderName: string,
-  setupFn: t.ArrowFunctionExpression | null,
-  imports: AddonImports
-): LoaderOutcome {
-  const makeCall = () =>
-    t.callExpression(t.identifier(loaderName), setupFn ? [setupFn] : [])
-
-  const loadersProp = findObjectProperty(previewObj, 'loaders')
+  setupFn: string | null
+): EditOutcome {
+  const callText = `${loaderName}(${setupFn ?? ''})`
+  const loadersProp = findObjectProperty(previewNode(parsed), 'loaders')
 
   if (!loadersProp) {
-    // No loaders at all. Only wire the loader in when the file used the
-    // addon (decorator or initialize) — which callers guarantee.
-    previewObj.properties.unshift(
-      t.objectProperty(t.identifier('loaders'), t.arrayExpression([makeCall()]))
-    )
+    // Callers only get here when the file used the addon.
+    prependProperty(parsed, `loaders: [${callText}]`)
     return 'changed'
   }
 
   const value = loadersProp.value
-
-  // `loaders: mswLoader` shorthand → `loaders: [mswLoader(...)]`
-  if (
-    t.isIdentifier(value) &&
-    value.name === (imports.mswLoader ?? loaderName)
-  ) {
-    loadersProp.value = t.arrayExpression([makeCall()])
+  if (isIdentifierNamed(value, loaderName)) {
+    replaceNode(parsed, value, `[${callText}]`)
     return 'changed'
   }
+  if (value.type !== 'ArrayExpression') return 'unchanged'
 
-  if (!t.isArrayExpression(value)) return 'unchanged'
-
-  for (let i = 0; i < value.elements.length; i++) {
-    const el = value.elements[i]
+  for (const el of value.elements) {
     if (el == null) continue
-    // Bare reference: `loaders: [mswLoader]`
-    if (t.isIdentifier(el) && el.name === (imports.mswLoader ?? loaderName)) {
-      value.elements[i] = makeCall()
+    if (isIdentifierNamed(el, loaderName)) {
+      replaceNode(parsed, el, callText)
       return 'changed'
     }
-    // Already a call: `loaders: [mswLoader()]`
-    if (
-      t.isCallExpression(el) &&
-      t.isIdentifier(el.callee) &&
-      el.callee.name === (imports.mswLoader ?? loaderName)
-    ) {
-      if (setupFn) {
-        if (el.arguments.length > 0) return 'conflict'
-        el.arguments.push(setupFn)
-        return 'changed'
-      }
-      return 'unchanged'
+    if (isCallTo(el, loaderName)) {
+      if (!setupFn) return 'unchanged'
+      if (el.arguments.length > 0) return 'conflict'
+      appendArgument(parsed, el, setupFn)
+      return 'changed'
     }
   }
 
-  // Loaders array exists but has no msw entry — add one.
-  value.elements.push(makeCall())
+  editList(parsed, value, (editor, list) =>
+    appendToList(editor, list, [callText])
+  )
   return 'changed'
 }
 
-// -------- drop `mswLoader`/`mswDecorator` references
-
-function stripMswRef(
-  obj: t.ObjectExpression,
+/** Whether `propName` holds `refName` or a call to it, alone or in an array. */
+function hasMswRef(
+  obj: ESTree.ObjectExpression,
   propName: string,
   refName: string
 ): boolean {
   const prop = findObjectProperty(obj, propName)
   if (!prop) return false
+  if (isIdentifierNamed(prop.value, refName)) return true
+  return (
+    prop.value.type === 'ArrayExpression' &&
+    prop.value.elements.some((el) => el != null && isMswRef(el, refName))
+  )
+}
+
+/** Drop `refName` entries from `propName`, and the property once they were all it held. */
+function stripMswRef(
+  parsed: ConfigFile,
+  propName: string,
+  refName: string
+): boolean {
+  const prop = findObjectProperty(previewNode(parsed), propName)
+  if (!prop) return false
   const value = prop.value
 
-  if (t.isIdentifier(value) && value.name === refName) {
-    obj.properties = obj.properties.filter((p) => p !== prop)
+  if (isIdentifierNamed(value, refName)) {
+    removeProperty(parsed, prop)
     return true
   }
-  if (t.isArrayExpression(value)) {
-    const before = value.elements.length
-    value.elements = value.elements.filter((el) => {
-      if (el == null) return true
-      if (t.isIdentifier(el) && el.name === refName) return false
-      if (
-        t.isCallExpression(el) &&
-        t.isIdentifier(el.callee) &&
-        el.callee.name === refName
-      )
-        return false
-      return true
-    })
-    if (value.elements.length === 0 && before > 0) {
-      obj.properties = obj.properties.filter((p) => p !== prop)
-      return true
-    }
-    return value.elements.length !== before
-  }
-  return false
-}
+  if (value.type !== 'ArrayExpression') return false
 
-// -------- CSF Next: ensure `addonMsw(...)` in `addons: [...]`
-
-type AddonOutcome = 'changed' | 'unchanged' | 'conflict'
-
-function ensureFactoriesAddon(
-  parsed: ConfigFile,
-  configObj: t.ObjectExpression,
-  imports: AddonImports,
-  setupFn: t.Expression | null,
-  warnings: string[]
-): AddonOutcome {
-  let localName = imports.addonDefault
-
-  const addonsProp = findObjectProperty(configObj, 'addons')
-  const addonsArray =
-    addonsProp && t.isArrayExpression(addonsProp.value)
-      ? addonsProp.value
-      : null
-
-  const removeNamespaceEntry = (): boolean => {
-    if (!imports.previewNamespace || !addonsArray) return false
-    const before = addonsArray.elements.length
-    addonsArray.elements = addonsArray.elements.filter(
-      (el) =>
-        !(el != null && t.isIdentifier(el) && el.name === imports.previewNamespace)
-    )
-    return addonsArray.elements.length !== before
-  }
-
-  // Look for an existing registration first (conflict detection must run
-  // before any mutation).
-  if (localName && addonsArray) {
-    for (const el of addonsArray.elements) {
-      if (el == null) continue
-      const isBare = t.isIdentifier(el) && el.name === localName
-      const isCall =
-        t.isCallExpression(el) &&
-        t.isIdentifier(el.callee) &&
-        el.callee.name === localName
-      if (!isBare && !isCall) continue
-      if (setupFn) {
-        if (isCall && (el as t.CallExpression).arguments.length > 0) {
-          warnings.push(
-            'A setup function could not be folded: the existing `addonMsw(...)` already receives one. You will need to merge them yourself.'
-          )
-          return 'conflict'
-        }
-        if (isCall) {
-          ;(el as t.CallExpression).arguments.push(setupFn)
-          removeNamespaceEntry()
-          return 'changed'
-        }
-      }
-      // Registered and nothing to fold — done, but a leftover injected
-      // namespace entry still gets cleaned up.
-      return removeNamespaceEntry() ? 'changed' : 'unchanged'
-    }
-  }
-
-  // Not registered yet — ensure the default import and inject the call.
-  if (!localName) {
-    localName = 'addonMsw'
-    let attached = false
-    for (const stmt of parsed._ast.program.body) {
-      if (!t.isImportDeclaration(stmt)) continue
-      if (stmt.source.value !== ADDON_PACKAGE) continue
-      stmt.specifiers.unshift(t.importDefaultSpecifier(t.identifier(localName)))
-      attached = true
-      break
-    }
-    if (!attached) {
-      parsed._ast.program.body.unshift(
-        t.importDeclaration(
-          [t.importDefaultSpecifier(t.identifier(localName))],
-          t.stringLiteral(ADDON_PACKAGE)
-        )
-      )
-    }
-  }
-
-  const call = t.callExpression(
-    t.identifier(localName),
-    setupFn ? [setupFn] : []
+  const refs = value.elements.filter(
+    (el): el is ESTree.Expression | ESTree.SpreadElement =>
+      el != null && isMswRef(el, refName)
   )
-
-  // The namespace entry injected by `storybook automigrate csf-factories`
-  // (`addons: [mswStorybookAddon]`) is replaced in place.
-  if (imports.previewNamespace && addonsArray) {
-    const nsIndex = addonsArray.elements.findIndex(
-      (el) =>
-        el != null && t.isIdentifier(el) && el.name === imports.previewNamespace
-    )
-    if (nsIndex !== -1) {
-      addonsArray.elements[nsIndex] = call
-      return 'changed'
-    }
-  }
-
-  if (!addonsProp) {
-    configObj.properties.unshift(
-      t.objectProperty(t.identifier('addons'), t.arrayExpression([call]))
-    )
-    return 'changed'
-  }
-  if (!addonsArray) {
-    warnings.push(
-      '`addons` in definePreview is not an array literal; you will need to register `addonMsw()` yourself.'
-    )
-    return 'conflict'
-  }
-  addonsArray.elements.unshift(call)
-  return 'changed'
-}
-
-/** Setup function carried by `mswLoader(setup)` entries in `loaders`. */
-function collectLoaderSetup(
-  previewObj: t.ObjectExpression,
-  loaderName: string
-): t.Expression | null | 'conflict' {
-  const prop = findObjectProperty(previewObj, 'loaders')
-  if (!prop) return null
-
-  const calls: t.CallExpression[] = []
-  const consider = (el: t.Node | null | undefined) => {
-    if (
-      el != null &&
-      t.isCallExpression(el) &&
-      t.isIdentifier(el.callee) &&
-      el.callee.name === loaderName &&
-      el.arguments.length > 0
-    ) {
-      calls.push(el)
-    }
-  }
-  if (t.isArrayExpression(prop.value)) {
-    for (const el of prop.value.elements) consider(el)
+  if (refs.length === 0) return false
+  if (refs.length === value.elements.length) {
+    removeProperty(parsed, prop)
   } else {
-    consider(prop.value)
-  }
-
-  if (calls.length === 0) return null
-  if (calls.length > 1 || calls[0].arguments.length > 1) return 'conflict'
-  const arg = calls[0].arguments[0]
-  return t.isExpression(arg) ? arg : 'conflict'
-}
-
-/** Index of a bare-identifier entry in `addons: [...]`, or -1. */
-function findAddonsEntryIndex(
-  previewObj: t.ObjectExpression,
-  name: string
-): number {
-  const prop = findObjectProperty(previewObj, 'addons')
-  if (!prop || !t.isArrayExpression(prop.value)) return -1
-  return prop.value.elements.findIndex(
-    (el) => el != null && t.isIdentifier(el) && el.name === name
-  )
-}
-
-/** Drop `import * as x from 'msw-storybook-addon/preview'` once its
- *  `addons` entry has been replaced. */
-function removePreviewNamespaceImport(parsed: ConfigFile): void {
-  parsed._ast.program.body = parsed._ast.program.body.filter((stmt) => {
-    if (!t.isImportDeclaration(stmt)) return true
-    if (stmt.source.value !== PREVIEW_SUBPATH) return true
-    return !stmt.specifiers.some((s) => t.isImportNamespaceSpecifier(s))
-  })
-}
-
-// -------- opt-in: preview-level `parameters.msw` → `beforeEach`
-
-function migratePreviewParameters(
-  previewObj: t.ObjectExpression,
-  warnings: string[]
-): boolean {
-  const parametersProp = findObjectProperty(previewObj, 'parameters')
-  if (!parametersProp || !t.isObjectExpression(parametersProp.value))
-    return false
-  const parameters = parametersProp.value
-  const mswProp = findObjectProperty(parameters, 'msw')
-  if (!mswProp) return false
-
-  const handlers = extractHandlers(mswProp.value)
-  if (!handlers) {
-    warnings.push(
-      'Preview-level `parameters.msw` has a shape the codemod does not recognize; you will need to migrate it to `beforeEach({ msw })` yourself.'
-    )
-    return false
-  }
-
-  if (handlers.length > 0 && hasAnyProperty(previewObj, 'beforeEach')) {
-    warnings.push(
-      'The preview already defines `beforeEach`; you will need to move the `parameters.msw` handlers into it yourself.'
-    )
-    return false
-  }
-
-  if (handlers.length > 0) {
-    const beforeEachProp = buildBeforeEachProperty(handlers)
-    const insertIdx = previewObj.properties.indexOf(parametersProp)
-    previewObj.properties.splice(insertIdx, 0, beforeEachProp)
-  }
-  // An empty handler list (`msw: []`) is simply dropped.
-
-  parameters.properties = parameters.properties.filter((p) => p !== mswProp)
-  if (parameters.properties.length === 0) {
-    previewObj.properties = previewObj.properties.filter(
-      (p) => p !== parametersProp
+    editList(parsed, value, (editor, list) =>
+      removeFromList(editor, list, refs)
     )
   }
   return true
 }
 
-// -------- helpers
+function ensureFactoriesAddon(
+  parsed: ConfigFile,
+  imports: AddonImports,
+  setupFn: string | null,
+  warnings: string[]
+): EditOutcome {
+  let localName = imports.addonDefault
 
-function removeStatement(body: t.Statement[], stmt: t.Statement): void {
-  const idx = body.indexOf(stmt)
-  if (idx !== -1) body.splice(idx, 1)
+  const addonsArray = (): ESTree.ArrayExpression | null => {
+    const prop = findObjectProperty(previewNode(parsed), 'addons')
+    return prop?.value.type === 'ArrayExpression' ? prop.value : null
+  }
+  const namespaceEntry = (): ESTree.Node | null => {
+    const addons = addonsArray()
+    const name = imports.previewNamespace
+    if (!addons || !name) return null
+    const entry = addons.elements.find(
+      (el) => el != null && isIdentifierNamed(el, name)
+    )
+    return entry ?? null
+  }
+  const removeNamespaceEntry = (): boolean => {
+    const addons = addonsArray()
+    const entry = namespaceEntry()
+    if (!addons || !entry) return false
+    editList(parsed, addons, (editor, list) =>
+      removeFromList(editor, list, [entry])
+    )
+    return true
+  }
+
+  // Conflict detection runs before any mutation.
+  const existing = localName ? addonsArray() : null
+  if (localName && existing) {
+    for (const el of existing.elements) {
+      if (el == null) continue
+      const isBare = isIdentifierNamed(el, localName)
+      const isCall = isCallTo(el, localName)
+      if (!isBare && !isCall) continue
+      if (setupFn && isCall) {
+        if (el.arguments.length > 0) {
+          warnings.push(
+            'A setup function could not be folded: the existing `addonMsw(...)` already receives one. You will need to merge them yourself.'
+          )
+          return 'conflict'
+        }
+        appendArgument(parsed, el, setupFn)
+        removeNamespaceEntry()
+        return 'changed'
+      }
+      // Registered and nothing to fold; a leftover namespace entry still goes.
+      return removeNamespaceEntry() ? 'changed' : 'unchanged'
+    }
+  }
+
+  if (!localName) {
+    localName = 'addonMsw'
+    check(parsed.setImport(localName, ADDON_PACKAGE))
+  }
+
+  const callText = `${localName}(${setupFn ?? ''})`
+
+  // The entry `storybook automigrate csf-factories` injects is replaced in place.
+  const entry = namespaceEntry()
+  if (entry) {
+    replaceNode(parsed, entry, callText)
+    return 'changed'
+  }
+
+  if (!findObjectProperty(previewNode(parsed), 'addons')) {
+    prependProperty(parsed, `addons: [${callText}]`)
+    return 'changed'
+  }
+  const addons = addonsArray()
+  if (!addons) {
+    warnings.push(
+      '`addons` in definePreview is not an array literal; you will need to register `addonMsw()` yourself.'
+    )
+    return 'conflict'
+  }
+  editList(parsed, addons, (editor, list) =>
+    prependToList(editor, list, [callText])
+  )
+  return 'changed'
+}
+
+/** Setup function text carried by `mswLoader(setup)` entries in `loaders`. */
+function collectLoaderSetup(
+  previewObj: ESTree.ObjectExpression,
+  loaderName: string
+): string | null | 'conflict' {
+  const prop = findObjectProperty(previewObj, 'loaders')
+  if (!prop) return null
+
+  const candidates =
+    prop.value.type === 'ArrayExpression' ? prop.value.elements : [prop.value]
+  const calls = candidates.filter(
+    (el): el is ESTree.CallExpression =>
+      el != null && isCallTo(el, loaderName) && el.arguments.length > 0
+  )
+
+  if (calls.length === 0) return null
+  if (calls.length > 1 || calls[0].arguments.length > 1) return 'conflict'
+  const arg = calls[0].arguments[0]
+  return arg.type === 'SpreadElement' ? 'conflict' : detachedTextOf(arg)
+}
+
+/** Index of a bare-identifier entry in `addons: [...]`, or -1. */
+function findAddonsEntryIndex(
+  previewObj: ESTree.ObjectExpression,
+  name: string
+): number {
+  const prop = findObjectProperty(previewObj, 'addons')
+  if (!prop || prop.value.type !== 'ArrayExpression') return -1
+  return prop.value.elements.findIndex(
+    (el) => el != null && isIdentifierNamed(el, name)
+  )
+}
+
+function migratePreviewParameters(
+  parsed: ConfigFile,
+  warnings: string[]
+): boolean {
+  const outcome = migrateMswOnObject(parsed.editor, previewNode(parsed))
+  if (outcome === 'unrecognized-shape') {
+    warnings.push(
+      'Preview-level `parameters.msw` has a shape the codemod does not recognize; you will need to migrate it to `beforeEach({ msw })` yourself.'
+    )
+  } else if (outcome === 'existing-before-each') {
+    warnings.push(
+      'The preview already defines `beforeEach`; you will need to move the `parameters.msw` handlers into it yourself.'
+    )
+  }
+  if (outcome !== 'changed') return false
+  parsed.editor.commit()
+  return true
+}
+
+/** The config object of the current parse; it exists once analysis passed. */
+function previewNode(parsed: ConfigFile): ESTree.ObjectExpression {
+  const { node } = parsed
+  if (!node) throw new RefusedEditError('the config object is gone')
+  return node
+}
+
+/**
+ * Config edits go through the text helpers, not the path API: they touch only
+ * the object's own properties, so a spread beside them is no reason to refuse.
+ *
+ * @example
+ * export default { ...base, loaders: [mswLoader] }
+ */
+function prependProperty(parsed: ConfigFile, text: string): void {
+  const { editor } = parsed
+  prependToList(editor, objectList(editor, previewNode(parsed)), [text])
+  editor.commit()
+}
+
+function removeProperty(parsed: ConfigFile, prop: ESTree.ObjectProperty): void {
+  const { editor } = parsed
+  removeFromList(editor, objectList(editor, previewNode(parsed)), [prop])
+  editor.commit()
+}
+
+/** Overwrite a node with source text written at column 0. */
+function replaceNode(
+  parsed: ConfigFile,
+  node: ESTree.Node,
+  text: string
+): void {
+  const { editor } = parsed
+  const indented = reindent(text, '', lineIndent(editor.code, node.start))
+  editor.edits.overwrite(node.start, node.end, indented)
+  editor.commit()
+}
+
+function appendArgument(
+  parsed: ConfigFile,
+  call: ESTree.CallExpression,
+  text: string
+): void {
+  const { editor } = parsed
+  appendToList(editor, argumentList(editor, call), [text])
+  editor.commit()
+}
+
+function editList(
+  parsed: ConfigFile,
+  array: ESTree.ArrayExpression,
+  edit: (editor: SourceEditor, list: SourceList) => void
+): void {
+  const { editor } = parsed
+  edit(editor, arrayList(editor, array))
+  editor.commit()
+}
+
+function isIdentifierNamed(node: ESTree.Node, name: string): boolean {
+  return node.type === 'Identifier' && node.name === name
+}
+
+function isCallTo(
+  node: ESTree.Node,
+  name: string
+): node is ESTree.CallExpression {
+  return node.type === 'CallExpression' && isIdentifierNamed(node.callee, name)
+}
+
+function isMswRef(node: ESTree.Node, name: string): boolean {
+  return isIdentifierNamed(node, name) || isCallTo(node, name)
 }

@@ -21,6 +21,8 @@ Most of this migration is automated: after upgrading the addon, run
 npx msw-storybook-addon migrate
 ```
 
+> The command requires Storybook 11 or higher. On Storybook 9 or 10, run `npx msw-storybook-addon@3.0.3 migrate` instead.
+
 It rewrites your preview and main config, and migrates `parameters.msw` to `beforeEach` in your stories. Anything it cannot migrate safely is listed for you to migrate yourself using the sections below — and don't worry, `parameters.msw` keeps working until you do.
 
 ### Storybook required version is now 9 or higher

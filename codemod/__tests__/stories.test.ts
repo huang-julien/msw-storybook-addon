@@ -50,7 +50,7 @@ describe('transformStory', () => {
       export const Foo = {
         beforeEach({ msw }) {
           msw.use(http.get('/u', () => HttpResponse.json({ name: 'A' })))
-        }
+        },
       }"
     `)
   })
@@ -70,10 +70,9 @@ describe('transformStory', () => {
       "import { http, HttpResponse } from 'msw'
       const meta = {
         title: 'X',
-
         beforeEach({ msw }) {
           msw.use(http.get('/u', () => HttpResponse.json({})))
-        }
+        },
       }
       export default meta"
     `)
@@ -97,7 +96,7 @@ describe('transformStory', () => {
       export const Foo = {
         beforeEach({ msw }) {
           msw.use(http.get('/u', () => HttpResponse.json({})))
-        }
+        },
       }"
     `)
   })
@@ -126,7 +125,7 @@ describe('transformStory', () => {
             http.get('/u', () => HttpResponse.json({})),
             http.get('/p', () => HttpResponse.json({}))
           )
-        }
+        },
       }"
     `)
   })
@@ -149,10 +148,9 @@ describe('transformStory', () => {
         beforeEach({ msw }) {
           msw.use(http.get('/u', () => HttpResponse.json({})))
         },
-
         parameters: {
-          layout: 'centered'
-        }
+          layout: 'centered',
+        },
       }"
     `)
   })
@@ -172,7 +170,7 @@ describe('transformStory', () => {
         "code": "export default { title: 'X' }
       export const Foo = {
         parameters: {
-          layout: 'centered'
+          layout: 'centered',
         },
       }",
         "skippedStories": [],
@@ -246,7 +244,7 @@ describe('transformStory', () => {
       export const Foo: Story = {
         beforeEach({ msw }) {
           msw.use(http.get('/u', () => HttpResponse.json({})))
-        }
+        },
       }"
     `)
   })
@@ -280,14 +278,12 @@ describe('transformStory', () => {
 
       const meta = preview.meta({
         title: 'Pages/HomePage',
-
         beforeEach({ msw }) {
           msw.use(http.get('/x', () => HttpResponse.json({})))
         },
-
         parameters: {
-          layout: 'fullscreen'
-        }
+          layout: 'fullscreen',
+        },
       })
 
       export const Default = meta.story()
@@ -295,7 +291,7 @@ describe('transformStory', () => {
       export const WithParams = meta.story({
         beforeEach({ msw }) {
           msw.use(http.get('/y', () => HttpResponse.json({})))
-        }
+        },
       })"
     `)
   })
@@ -317,12 +313,12 @@ describe('transformStory', () => {
       export default { title: 'X' }
       export const Foo = () => null
       Foo.story = {
-        name: 'Custom name'
+        name: 'Custom name',
       }
 
       Foo.beforeEach = ({ msw }) => {
         msw.use(http.get('/u', () => HttpResponse.json({})))
-      };"
+      }"
     `)
   })
 
@@ -343,7 +339,7 @@ describe('transformStory', () => {
       export const Foo = () => null
       Foo.beforeEach = ({ msw }) => {
         msw.use(http.get('/u', () => HttpResponse.json({})))
-      };"
+      }"
     `)
   })
 
@@ -385,7 +381,105 @@ describe('transformStory', () => {
       export const Foo = () => null
       Foo.beforeEach = ({ msw }) => {
         msw.use(http.get('/u', () => HttpResponse.json({})))
-      };"
+      }"
+    `)
+  })
+
+  it('carries comments of the handler list and the msw key into beforeEach', () => {
+    const src = dedent`
+      import { http } from 'msw'
+      export default { title: 'X' }
+      export const Foo = {
+        parameters: {
+          // shared mocks
+          msw: {
+            handlers: [ // first
+              http.get('/a'), // why
+              /* second */ http.get('/b'),
+            ],
+          },
+        },
+      }
+    `
+    expect(transformStory(src).code).toMatchInlineSnapshot(`
+      "import { http } from 'msw'
+      export default { title: 'X' }
+      export const Foo = {
+        // shared mocks
+        beforeEach({ msw }) {
+          msw.use(
+            // first
+            // why
+            http.get('/a'),
+            /* second */ http.get('/b')
+          )
+        },
+      }"
+    `)
+  })
+
+  it('carries comments of named-object handlers into msw.use(...)', () => {
+    const src = dedent`
+      import { http } from 'msw'
+      export default { title: 'X' }
+      export const Foo = {
+        parameters: {
+          msw: {
+            handlers: {
+              // users
+              users: http.get('/u'),
+              /* posts */ posts: [http.get('/p'), http.get('/q')],
+            },
+          },
+        },
+      }
+    `
+    expect(transformStory(src).code).toMatchInlineSnapshot(`
+      "import { http } from 'msw'
+      export default { title: 'X' }
+      export const Foo = {
+        beforeEach({ msw }) {
+          msw.use(
+            // users
+            http.get('/u'),
+            /* posts */ http.get('/p'),
+            http.get('/q')
+          )
+        },
+      }"
+    `)
+  })
+
+  it('keeps the ASI guard of the statement after a rewritten CSF2 annotation', () => {
+    const src = dedent`
+      export default { title: 'X' }
+      export const Foo = () => null
+      Foo.parameters = {
+        msw: [http.get('/u')],
+      }
+      ;[Foo].forEach(register)
+    `
+    expect(transformStory(src).code).toMatchInlineSnapshot(`
+      "export default { title: 'X' }
+      export const Foo = () => null
+      Foo.beforeEach = ({ msw }) => {
+        msw.use(http.get('/u'))
+      }
+      ;[Foo].forEach(register)"
+    `)
+  })
+
+  it('keeps the ASI guard of the statement after a removed CSF2 annotation', () => {
+    const src = dedent`
+      export default { title: 'X' }
+      export const Foo = () => null
+      Foo.parameters = { msw: [] }
+      ;[Foo].forEach(register)
+    `
+    expect(transformStory(src).code).toMatchInlineSnapshot(`
+      "export default { title: 'X' }
+      export const Foo = () => null
+      ;[Foo].forEach(register)"
     `)
   })
 })
